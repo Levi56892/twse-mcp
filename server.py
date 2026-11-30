@@ -624,7 +624,7 @@ def get_margin_market(days: int = 250) -> dict:
     """大盤融資維持率（上市、上櫃，皆扣除 ETF；每天收盤後由 GitHub Actions 的 margin_market.py 推估）。
     days：最近幾個交易日（最多 500）。回傳 {"上市": rows, "上櫃": rows}，
     rows 每列 [日期, 維持率(1.35＝135%), 融資市值(億), 推估融資金額(億), 融資餘額(張)]。"""
-    d = _store_json("margin_market.json", 1800)
+    d = _store_json("margin_market.json", 300)
     n = max(1, min(int(days or 250), 500))
     return {k: (v or [])[-n:] for k, v in d.items()} if d else {"上市": [], "上櫃": [], "error": "尚未產生資料"}
 
@@ -632,7 +632,7 @@ def get_margin_market(days: int = 250) -> dict:
 @mcp.tool()
 def get_store_status() -> dict:
     """查看歷史資料庫的狀態：最後更新時間、還有多少交易日待回補。"""
-    st = _store_json("status.json", 600)
+    st = _store_json("status.json", 300)
     days = st.get("days", {})
     filled = sorted(d for d, v in days.items() if any(x == 1 for x in v.values()))
     return {"updated_at": st.get("updated_at"), "remaining_days": st.get("remaining_days"),
