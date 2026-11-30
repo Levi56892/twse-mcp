@@ -396,11 +396,27 @@ def collect_day(d, buf):
     iso = d.isoformat()
     st = DAYS.setdefault(iso, {})
     results = {}
+    recent = d >= datetime.now(TW).date() - timedelta(days=14)
 
     def run(market):
         parts = {}
+        attempt(market, parts)
+        # 最近的日子如果有項目抓取出錯，等一下在同一次執行裡重試（11-30 上市股價就是這樣漏掉的）
+        for wait in (60, 120) if recent else ():
+            bad = [k for k, _ in SOURCES[market] if (market, k) in failed]
+            if not bad or time_left() < 600:
+                break
+            log(f"  {iso} {market} {'、'.join(bad)} 出錯，{wait} 秒後重試")
+            time.sleep(wait)
+            attempt(market, parts)
+        results[market] = parts
+
+    failed = set()
+
+    def attempt(market, parts):
         for kind, fn in SOURCES[market]:
             key = f"{market}:{kind}"
+            failed.discard((market, kind))
             if st.get(key) is not None:
                 continue
             if kind != "price" and st.get(f"{market}:price") == 0:
@@ -420,18 +436,23 @@ def collect_day(d, buf):
                 broken[key] = 0
             except Exception as e:  # noqa: BLE001
                 broken[key] = broken.get(key, 0) + 1
+                failed.add((market, kind))
                 log(f"  {iso} {key} 失敗：{e}")
                 if broken[key] == 8:
                     log(f"  !! {key} 連續失敗 8 次，本次先停用")
             if kind == "price" and st.get(key) == 0:
                 break
-        results[market] = parts
 
     threads = [threading.Thread(target=run, args=(m,)) for m in SOURCES]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
+    # 只要有一個市場有股價就是交易日：最近兩週內抓到空資料的不要記成「沒資料」，下次再抓
+    if recent and any(st.get(f"{m}:price") == 1 for m in SOURCES):
+        for key in [k for k, v in st.items() if v == 0]:
+            del st[key]
+            log(f"  {iso} {key} 是空的，但當天有開盤，下次再抓")
     for m, parts in results.items():
         if parts:
             buf.add_day(d, m, parts)

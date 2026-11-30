@@ -244,7 +244,7 @@ def main():
     y1 = date.today().year
     years = range(y1 - WARMUP_YEARS, y1 + 1)
     agg = {"上市": {}, "上櫃": {}}
-    last_stock = {}
+    tails = {}        # {代號: (市場, 成數, {最近 15 天: (餘額, 收盤, 成本)})}，給排行用
     root = os.path.join(DATA, "daily")
     for code in sorted(os.listdir(root)):
         if not (len(code) == 4 and code.isdigit() and code[0] != "0"):
@@ -263,17 +263,23 @@ def main():
         A = agg[mkt]
         m = model(rows)
         add_model(A, m, r)
-        # 個股最新一天（給排行用）
-        ds = sorted(m)
-        if ds:
-            bal, close, avg = m[ds[-1]]
-            if bal and avg:
-                back = lambda n: bal - m[ds[-1 - n]][0] if len(ds) > n else None  # noqa: E731
-                last_stock[code] = [ds[-1], code, (info.get(code) or {}).get("name") or code, mkt, close, int(bal),
-                                    back(1), back(5), round(avg, 2), round(close / (avg * r), 4),
-                                    round(bal * 1000 * avg * r / 1e8, 2),
-                                    round(close / m[ds[-2]][1] - 1, 5) if len(ds) > 1 and m[ds[-2]][1] else None,
-                                    [round(b * 1000 * a * r / 1e8, 2) if a else 0 for b, _, a in (m[x] for x in ds[-11:])]]
+        tails[code] = (mkt, r, {d: m[d] for d in sorted(m)[-15:]})
+
+    # 個股排行的日期：上市、上櫃「都有資料」的最新一天（其中一邊漏抓時，排行才不會只剩另一邊）
+    latest = min((max(A) for A in agg.values() if A), default=None)
+    last_stock = {}
+    for code, (mkt, r, m) in tails.items():
+        ds = [d for d in sorted(m) if d <= latest]
+        if not ds or ds[-1] != latest:
+            continue
+        bal, close, avg = m[latest]
+        if bal and avg:
+            back = lambda n: bal - m[ds[-1 - n]][0] if len(ds) > n else None  # noqa: E731
+            last_stock[code] = [latest, code, (info.get(code) or {}).get("name") or code, mkt, close, int(bal),
+                                back(1), back(5), round(avg, 2), round(close / (avg * r), 4),
+                                round(bal * 1000 * avg * r / 1e8, 2),
+                                round(close / m[ds[-2]][1] - 1, 5) if len(ds) > 1 and m[ds[-2]][1] else None,
+                                [round(b * 1000 * a * r / 1e8, 2) if a else 0 for b, _, a in (m[x] for x in ds[-11:])]]
 
     # ---- ETF（含 ETF 版本用）：每天一個檔，抓過不重抓 ----
     days_all = sorted(set(agg["上市"]) | set(agg["上櫃"]))
@@ -341,8 +347,7 @@ def main():
             print(f"{mkt} 校正係數 {last}：{ks[last]:.4f}（有官方數字 {len(ks)} 天）")
     # 全市場個股排行（只算最新交易日有資料的股票）
     # 每列 [日期, 代號, 名稱, 市場, 收盤, 融資餘額張, 日增減, 5日增減, 融資成本, 維持率, 融資金額億, 漲跌幅, 近11日融資金額億[]（算 10 日變化）]
-    latest = max((v[0] for v in last_stock.values()), default=None)
-    pool = [v for v in last_stock.values() if v[0] == latest]
+    pool = list(last_stock.values())
     out["排行金額"] = sorted(pool, key=lambda v: -v[10])[:RANK_N]
     dl = lambda v: v[12][-1] - v[12][-2] if len(v[12]) > 1 else 0  # noqa: E731  融資金額日變動
     half = RANK_N // 2   # 融資金額增加前 15 ＋ 減少前 15
