@@ -67,7 +67,17 @@ def unified_min(base_date, hhmmss, now):
     return round(mins, 2)
 
 
+try:
+    import sj_source   # 永豐金 API（Render 才有金鑰；GitHub Actions 手動備援沒有，照舊用期交所）
+    SJ = sj_source.ENABLED
+except Exception:  # noqa: BLE001
+    sj_source, SJ = None, False
+
+
 def fetch_night():
+    if SJ:             # 12-01 起期交所對 Render 回 520，改用永豐；只收夜盤的報價
+        q = sj_source.fut_quote()
+        return q if q["SymbolID"].endswith("-M") else None
     body = {"MarketType": "1", "SymbolType": "F", "KindID": "1", "CID": "TXF", "ExpireMonth": "",
             "RowSize": "全部", "PageNo": "", "SortColumn": "", "AscDesc": "A"}
     r = session.post(URL, json=body, timeout=10)

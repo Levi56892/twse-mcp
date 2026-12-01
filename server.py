@@ -828,7 +828,7 @@ def _fut_row(q):
 
 @mcp.tool()
 def get_futures(cid: str = "TXF", session: str = "auto") -> dict:
-    """取得期貨即時報價（期交所 MIS，約數秒延遲）。cid：TXF 台指期、MXF 小台、TMF 微台等。
+    """取得期貨即時報價（台指期用永豐金，其他用期交所 MIS，約數秒延遲）。cid：TXF 台指期、MXF 小台、TMF 微台等。
     session：day 日盤、night 夜盤、auto 依台灣時間自動判斷。
     回傳 near（成交量最大的近月合約）、contracts（各月份）、session。"""
     now = datetime.now(TW_TZ)
@@ -836,6 +836,16 @@ def get_futures(cid: str = "TXF", session: str = "auto") -> dict:
     if session == "auto":
         session = "day" if 830 <= hm <= 1350 else "night"
     mt = "0" if session == "day" else "1"
+
+    # 台指期：有永豐就用永豐（12-01 起期交所對 Render 回 520）；日盤／夜盤依最後成交時間判斷
+    if cid.upper() == "TXF" and _sj_ok():
+        try:
+            import sj_source
+            near = _fut_row(_cached("fut:sj", QUOTE_TTL, sj_source.fut_quote))
+        except Exception as e:  # noqa: BLE001
+            return {"error": f"永豐台指期：{type(e).__name__}: {e}"}
+        return {"session": "day" if near["symbol"].endswith("-F") else "night", "near": near,
+                "contracts": [near], "source": "sinopac"}
 
     def go():
         rows = _taifex_quotes(cid, mt)

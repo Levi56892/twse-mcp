@@ -175,6 +175,53 @@ def kbars(key, start, end):
     return out
 
 
+def fut_quote():
+    """台指期即時報價（12-01 起取代期交所 MIS，期交所對 Render 回 520）。
+    近月、次月連續合約一起查，取成交量較大的那個；欄位名稱跟期交所一樣，各處原本的計算不用改。
+    SymbolID 結尾 -F＝日盤、-M＝夜盤，依「最後成交時間」判斷。抓不到就丟出例外。"""
+    a = api()
+    cs = []
+    for code in ("TXFR1", "TXFR2"):
+        try:
+            c = a.Contracts.Futures.TXF[code]
+        except Exception:  # noqa: BLE001
+            c = None
+        if c is not None:
+            cs.append(c)
+    if not cs:
+        raise RuntimeError("永豐找不到台指期合約")
+    _wait()
+    snaps = [s for s in a.snapshots(cs) if s.close]
+    if not snaps:
+        raise RuntimeError("永豐沒有台指期報價")
+    s = max(snaps, key=lambda x: (x.ts // 86_400_000_000_000, x.total_volume or 0))   # 先比日期，再比成交量
+    c = next((x for x in cs if s.code in (x.code, getattr(x, "target_code", None))), None)
+    name = (getattr(c, "target_code", None) if c is not None else None) or s.code
+    ts = datetime.fromtimestamp(s.ts / 1e9, tz=timezone.utc)      # 永豐的 ts 是「台灣時間當成 UTC」
+    day = 845 <= ts.hour * 100 + ts.minute <= 1359
+    return {
+        "SymbolID": f"{name}-{'F' if day else 'M'}", "DispCName": "台指期",
+        "CLastPrice": s.close,
+        "CRefPrice": round(s.close - (s.change_price or 0), 2),   # 參考價＝現價－漲跌（合約上的參考價換盤時可能是舊的）
+        "COpenPrice": s.open, "CHighPrice": s.high, "CLowPrice": s.low,
+        "CTotalVolume": s.total_volume,
+        "CTime": ts.strftime("%H%M%S"), "CDate": ts.strftime("%Y%m%d"),
+    }
+
+
+def tx_day_minutes():
+    """今天台指期日盤的 1 分 K → [[距 09:00 分鐘數, 收盤價, 從 08:45 起的累計口數]]，用來補中斷的那一段。"""
+    d = datetime.now(TW).strftime("%Y-%m-%d")
+    out, vol = [], 0
+    for dt, _o, _h, _l, c, v, _amt in kbars("TX", d, d):
+        hm = dt.hour * 100 + dt.minute
+        if dt.strftime("%Y-%m-%d") != d or not 845 <= hm <= 1345 or not c:
+            continue
+        vol += v or 0
+        out.append([dt.hour * 60 + dt.minute - 540, c, vol])
+    return out
+
+
 def fetch(ex_list):
     """ex_list：['tse_2330.tw', 'otc_o00.tw', ...]（跟 MIS 一樣的寫法）→ MIS 格式的 rows；整批失敗回傳 None。"""
     keys = [e.split("_", 1)[1].rsplit(".", 1)[0] for e in ex_list]

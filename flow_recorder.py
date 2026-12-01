@@ -401,6 +401,7 @@ class Recorder:
         self.idx = {"t00": [], "o00": [], "tx": []}   # 加權、櫃買、台指期近月的盤中走勢 [[m, 價]]
         self.tx_sym = None
         self.tx_first = None
+        self.tx_fill = [0, 0.0]   # 補台指期缺口：已試幾次、上次嘗試時間
         self.ex = None         # 決定好的 ex_ch 清單
         self.seeded = False
         self.covered = 0
@@ -442,7 +443,16 @@ class Recorder:
                     self._pt(c, hh * 60 + mm + ss / 60 - START, z)
                 except ValueError:
                     pass
-        # 台指期（期交所 MIS）：取成交量最大的近月合約
+        # 台指期：有永豐就用永豐（12-01 起期交所對 Render 回 520，不再去連），沒有才用期交所 MIS
+        if SJ:
+            try:
+                q = sj_source.fut_quote()
+                if q["CDate"] == self.today and q["SymbolID"].endswith("-F"):
+                    self._tx_point(q)
+                    self._tx_fill_gap()
+            except Exception as e:  # noqa: BLE001
+                log("台指期抓取失敗（永豐）", type(e).__name__, str(e)[:100])
+            return
         try:
             body = {"MarketType": "0", "SymbolType": "F", "KindID": "1", "CID": "TXF", "ExpireMonth": "",
                     "RowSize": "全部", "PageNo": "", "SortColumn": "", "AscDesc": "A"}
@@ -451,18 +461,39 @@ class Recorder:
             ql = ((r.json().get("RtData") or {}).get("QuoteList")) or []
             ql = [q for q in ql if str(q.get("SymbolID", "")).endswith("-F") and "/" not in str(q.get("SymbolID", ""))]
             if ql:
-                q = max(ql, key=lambda q: num(q.get("CTotalVolume")) or 0)
-                t = str(q.get("CTime") or "").zfill(6)
-                self.tx_sym = q.get("SymbolID")
-                vol = num(q.get("CTotalVolume"))
-                if self.tx_first is None and vol:
-                    # 第一次抓到時已成交的量，用 (開+高+低+收)/4 估算均價的起點
-                    o_, h_, l_, c_ = (num(q.get(k)) for k in ("COpenPrice", "CHighPrice", "CLowPrice", "CLastPrice"))
-                    vals = [x for x in (o_, h_, l_, c_) if x]
-                    self.tx_first = {"vol": vol, "typ": round(sum(vals) / len(vals), 2) if vals else c_}
-                self._pt("tx", int(t[:2]) * 60 + int(t[2:4]) + int(t[4:6]) / 60 - START, num(q.get("CLastPrice")), vol)
+                self._tx_point(max(ql, key=lambda q: num(q.get("CTotalVolume")) or 0))
         except Exception as e:  # noqa: BLE001
             log("台指期抓取失敗", type(e).__name__, str(e)[:100])
+
+    def _tx_point(self, q):
+        t = str(q.get("CTime") or "").zfill(6)
+        self.tx_sym = q.get("SymbolID")
+        vol = num(q.get("CTotalVolume"))
+        if self.tx_first is None and vol:
+            # 第一次抓到時已成交的量，用 (開+高+低+收)/4 估算均價的起點
+            o_, h_, l_, c_ = (num(q.get(k)) for k in ("COpenPrice", "CHighPrice", "CLowPrice", "CLastPrice"))
+            vals = [x for x in (o_, h_, l_, c_) if x]
+            self.tx_first = {"vol": vol, "typ": round(sum(vals) / len(vals), 2) if vals else c_}
+        self._pt("tx", int(t[:2]) * 60 + int(t[2:4]) + int(t[4:6]) / 60 - START, num(q.get("CLastPrice")), vol)
+
+    def _tx_fill_gap(self):
+        """台指期走勢中間斷超過 3 分鐘：用永豐今天的 1 分 K 補上（一天最多試 5 次、每次至少隔 5 分鐘）。"""
+        arr = self.idx["tx"]
+        gaps = [(a, b) for a, b in zip(arr, arr[1:]) if b[0] - a[0] > 3]
+        if not gaps or self.tx_fill[0] >= 5 or time.time() - self.tx_fill[1] < 300:
+            return
+        self.tx_fill = [self.tx_fill[0] + 1, time.time()]
+        bars, add = sj_source.tx_day_minutes(), []
+        for a, b in gaps:
+            va, vb = (a[2] if len(a) > 2 else None), (b[2] if len(b) > 2 else None)
+            for m, p, v in bars:
+                if a[0] + 0.5 < m < b[0] - 0.5:
+                    if va is not None and vb is not None:
+                        v = min(max(v, va), vb)   # 累計量夾在缺口前後兩點之間，均價才不會跳
+                    add.append([m, p, v])
+        if add:
+            self.idx["tx"] = sorted(arr + add, key=lambda x: x[0])
+        log(f"補台指期缺口 {len(gaps)} 段，共 {len(add)} 點")
 
     def step(self):
         # 大盤先單獨抓：不受全市場一輪 20 批的影響，任何一批失敗都不會讓指數斷掉
