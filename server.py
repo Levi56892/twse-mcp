@@ -1601,7 +1601,7 @@ def _rec_run():
 
 def _rec_should_run(now):
     hm = now.hour * 100 + now.minute
-    return now.weekday() < 5 and 857 <= hm < 1337   # 8:57 才啟動：太早啟動證交所資料源容易擋或逾時
+    return now.weekday() < 5 and 857 <= hm < 1345   # 8:57 才啟動：太早啟動證交所資料源容易擋或逾時；記錄器自己記到 13:46（台指期日盤 13:45 收盤）
 
 
 def _rec_start(force=False):
@@ -1667,7 +1667,7 @@ def _night_start():
 
 
 def _scheduler():
-    """每分鐘檢查一次：交易日 08:57～13:37（資金流）、14:58～隔天 05:04（夜盤）之間沒在記錄就啟動；
+    """每分鐘檢查一次：交易日 08:57～13:46（資金流＋台指期日盤）、14:58～隔天 05:04（夜盤）之間沒在記錄就啟動；
     記錄中每 5 分鐘戳自己一下，避免 Render 休眠。"""
     self_url = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
     n = 0
@@ -1679,7 +1679,11 @@ def _scheduler():
                 _rec_start()
             if night:
                 _night_start()
-            if day or night:
+            # 日盤收工（13:46）到夜盤開始（14:58）、開盤前（08:40～08:57）也要保持清醒：
+            # 12-02 下午在空檔睡著，14:58 夜盤沒啟動，一直到 16:48 有人連進來才開始記
+            hm = now.hour * 100 + now.minute
+            bridge = now.weekday() < 5 and (1330 <= hm < 1458 or 840 <= hm < 857)
+            if day or night or bridge:
                 n += 1
                 if self_url and n % 5 == 0:
                     try:
@@ -1693,7 +1697,7 @@ def _scheduler():
 
 @mcp.tool()
 def start_recorder(force: bool = False) -> dict:
-    """喚醒伺服器並啟動「盤中資金流記錄器」（交易日 08:57～13:37 有效；force=true 可在其他時間手動啟動）。
+    """喚醒伺服器並啟動「盤中資金流記錄器」（交易日 08:57～13:46 有效；force=true 可在其他時間手動啟動）。
     回傳：result（started / already_running / outside_hours / done_today / no_token）、status、day、started。"""
     r = _rec_start(force=force)
     return {"result": r, "status": _rec["status"], "day": _rec["day"], "started": _rec["started"],
