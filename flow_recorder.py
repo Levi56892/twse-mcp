@@ -409,6 +409,7 @@ class Recorder:
         self.today = datetime.now(TW).strftime("%Y%m%d")
         self.open_today = False  # 有沒有看到今天日期的報價
         self.resumed = False     # 接續同一天已存的紀錄（伺服器重啟時）
+        self.ev = IndustryEvents()   # 產業即時動向（事件時間軸）
 
     def resolve_markets(self):
         if MARKET:
@@ -618,6 +619,7 @@ class Recorder:
                 self.thist[-1] = tsnap
             else:
                 self.thist.append(tsnap)
+            self.ev.update(self, m)
 
     def payload(self):
         today = datetime.now(TW)
@@ -650,7 +652,167 @@ class Recorder:
             "thist": self.thist,
             # 大盤走勢：加權（t00）、櫃買（o00）、台指期近月（tx）
             "idx": {**self.idx, "tx_symbol": self.tx_sym, "tx_first": self.tx_first},
+            # 產業即時動向：事件清單＋全市場累計成交金額
+            "events": self.ev.payload(),
         }
+
+
+
+
+# ---------- 產業即時動向（盤中事件時間軸） ----------
+# 每一輪（約 60 秒）把個股併成「產業」（證交所產業別）與「族群」（themes.txt），算市值加權漲跌%、累計成交金額、
+# 累計主動買賣淨額，依下面五種規則產生事件，給貢獻點數頁的「產業即時動向」用：
+#   strong 目前最強勢：加權漲幅第一名換人         weak 目前最弱勢：跌幅第一名換人
+#   focus  吸金焦點：近 5 分鐘淨流入第一名換人      surge 量能增強：近 5 分鐘成交額 ≥ 平常的 2.5 倍
+#   disperse 資金渙散：近 15 分鐘曾大幅淨流入，近 5 分鐘轉成淨流出
+EV_WIN = 5            # 比較的時間窗（分鐘）
+EV_START = 3          # 09:03 以後才判斷（避開開盤第一分鐘的雜訊）
+EV_COOL = {"strong": 15, "weak": 15, "focus": 10, "surge": 20, "disperse": 20}   # 同一族群同一種事件的冷卻時間（分鐘）
+EV_MIN_AMT = 5e8      # 參加強弱排名的最低累計成交金額（元）
+EV_FOCUS = 2e8        # 吸金焦點：近 5 分鐘淨流入至少 2 億
+EV_SURGE_MIN = 3e8    # 量能增強：近 5 分鐘成交至少 3 億
+EV_DISP_IN, EV_DISP_OUT = 2e8, -1e8
+
+
+class IndustryEvents:
+    def __init__(self):
+        self.shares = None     # code -> 已發行股數（市值加權用；抓不到就等權）
+        self.series = {}       # 族群鍵 -> [(m, pct, amt, net)]
+        self.events = []
+        self.last = {}         # (類型) -> 目前第一名的族群鍵
+        self.fired = {}        # (類型, 族群鍵) -> 上次觸發的分鐘
+        self.mamt = []         # 全市場累計成交金額 [[m, 億]]
+
+    def load_shares(self):
+        if self.shares is not None:
+            return
+        self.shares = {}
+        for base, path, keys in ((TWSE_API, "/opendata/t187ap03_L", ("公司代號", "已發行普通股數或TDR原股發行股數")),
+                                 (TPEX_API, "/mopsfin_t187ap03_O", ("SecuritiesCompanyCode", "IssueShares"))):
+            try:
+                for d in session.get(base + path, timeout=40).json():
+                    c, n = str(d.get(keys[0], "")).strip(), num(d.get(keys[1]))
+                    if c and n:
+                        self.shares[c] = n
+            except Exception as e:  # noqa: BLE001
+                log("產業動向：抓發行股數失敗（改用等權）", type(e).__name__, str(e)[:80])
+        log(f"產業動向：發行股數 {len(self.shares)} 檔")
+
+    def groups(self):
+        g = {}
+        for c in list(IND):
+            if IND.get(c):
+                g.setdefault(("產業", IND[c]), []).append(c)
+        for n, cs in THEMES:
+            g[("族群", n)] = cs
+        return g
+
+    def restore(self, pl):
+        ev = pl.get("events") or {}
+        self.events = ev.get("list") or []
+        self.mamt = ev.get("mamt") or []
+        for e in self.events:
+            key = e["k"] + "|" + e["g"]
+            self.fired[(e["type"], key)] = e["m"]
+            if e["type"] in ("strong", "weak", "focus"):
+                self.last[e["type"]] = key
+
+    def _fire(self, m, typ, key, info):
+        lastm = self.fired.get((typ, key))
+        if lastm is not None and m - lastm < EV_COOL[typ]:
+            return False
+        self.fired[(typ, key)] = m
+        k, g = key.split("|", 1)
+        hh, mm = divmod(int(START + m), 60)
+        self.events.append({"m": round(m, 2), "t": f"{hh:02d}:{mm:02d}", "k": k, "g": g, "type": typ, **info})
+        self.events = self.events[-300:]
+        return True
+
+    def update(self, rec, m):
+        try:
+            self._update(rec, m)
+        except Exception as e:  # noqa: BLE001
+            log("產業動向計算錯誤", type(e).__name__, e)
+
+    def _update(self, rec, m):
+        self.load_shares()
+        pct = {}
+        for c, (_, y, z) in rec.sinfo.items():
+            if y and z:
+                pct[c] = (z - y) / y * 100
+        tot_amt = sum(rec.samt.values())
+        if self.mamt and int(self.mamt[-1][0]) == int(m):
+            self.mamt[-1] = [m, round(tot_amt / 1e8, 2)]
+        else:
+            self.mamt.append([m, round(tot_amt / 1e8, 2)])
+        stat = {}
+        for (k, g), cs in self.groups().items():
+            have = [c for c in cs if c in pct]
+            if len(have) < 3:
+                continue
+            ws = [(self.shares.get(c) or 0) * (rec.sinfo[c][1] or 0) for c in have]
+            if sum(ws) <= 0:
+                ws = [1.0] * len(have)
+            gp = sum(w * pct[c] for w, c in zip(ws, have)) / sum(ws)
+            amt = sum(rec.samt.get(c, 0.0) for c in have)
+            net = sum(rec.snet.get(c, 0.0) for c in have)
+            key = k + "|" + g
+            s = self.series.setdefault(key, [])
+            if s and int(s[-1][0]) == int(m):
+                s[-1] = (m, gp, amt, net)
+            else:
+                s.append((m, gp, amt, net))
+            # 近 5 分鐘、近 15 分鐘的變化
+            past = next((p for p in reversed(s) if p[0] <= m - EV_WIN), None)
+            past15 = [p for p in s if m - 15 <= p[0] <= m]
+            stat[key] = {"pct": gp, "amt": amt, "net": net, "codes": have,
+                         "d_amt": amt - past[2] if past else None, "d_net": net - past[3] if past else None,
+                         "max_in": max((b[3] - a[3] for a, b in zip(past15, past15[EV_WIN:])), default=None)}
+        if m < EV_START or not stat:
+            return
+
+        def tops(codes, rev):
+            arr = sorted((c for c in codes if c in pct), key=lambda c: pct[c], reverse=rev)[:2]
+            return [[rec.sinfo[c][0], round(pct[c], 2)] for c in arr]
+
+        big = {k: v for k, v in stat.items() if v["amt"] >= EV_MIN_AMT}
+        if big:
+            for typ, pick, rev in (("strong", max, True), ("weak", min, False)):
+                key = pick(big, key=lambda k: big[k]["pct"])
+                v = big[key]
+                if self.last.get(typ) != key and ((typ == "strong" and v["pct"] > 0) or (typ == "weak" and v["pct"] < 0)):
+                    self.last[typ] = key
+                    self._fire(m, typ, key, {"pct": round(v["pct"], 2), "stocks": tops(v["codes"], rev)})
+        flows = {k: v for k, v in stat.items() if v["d_net"] is not None}
+        if flows:
+            key = max(flows, key=lambda k: flows[k]["d_net"])
+            v = flows[key]
+            if v["d_net"] >= EV_FOCUS and self.last.get("focus") != key:
+                self.last["focus"] = key
+                self._fire(m, "focus", key, {"pct": round(v["pct"], 2), "net5": round(v["d_net"] / 1e8, 2)})
+        # 量能增強、資金渙散：同一分鐘各只留最明顯的 2 個（相關族群常一起動，全列會太吵）
+        surge, disp = [], []
+        for key, v in flows.items():
+            if v["d_amt"] is not None and m >= 15 and v["amt"] > 0:
+                avg5 = (v["amt"] - v["d_amt"]) / max(1.0, (m - EV_WIN) / EV_WIN)   # 這 5 分鐘以前，平均每 5 分鐘成交額
+                if v["d_amt"] >= EV_SURGE_MIN and v["d_amt"] >= 2.5 * avg5:
+                    surge.append((v["d_amt"] / max(avg5, 1.0), key, v))
+            if v["max_in"] is not None and v["max_in"] >= EV_DISP_IN and v["d_net"] <= EV_DISP_OUT:
+                disp.append((-v["d_net"], key, v))
+        for typ, arr in (("surge", surge), ("disperse", disp)):
+            n = 0
+            for _, key, v in sorted(arr, key=lambda x: -x[0]):
+                if n >= 2:
+                    break
+                if typ == "surge":
+                    info = {"pct": round(v["pct"], 2), "amt": round(v["amt"] / 1e8, 1),
+                            "share": round(v["amt"] / tot_amt * 100, 2) if tot_amt else None}
+                else:
+                    info = {"pct": round(v["pct"], 2), "net5": round(v["d_net"] / 1e8, 2)}
+                n += self._fire(m, typ, key, info)
+
+    def payload(self):
+        return {"list": self.events, "mamt": self.mamt}
 
 
 class Pusher:
@@ -732,6 +894,7 @@ def resume(rec, pl):
             if len(st) > 5 and st[5]:
                 rec.samt[st[0]] = st[5] * 1e8
         rec.seeded = bool(pl.get("seeded"))
+        rec.ev.restore(pl)
         rec.resumed = True
         log(f"接續今天的紀錄：{len(rec.hist)} 點")
     except Exception as e:  # noqa: BLE001

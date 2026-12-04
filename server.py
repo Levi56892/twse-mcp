@@ -753,7 +753,9 @@ def get_contribution() -> dict:
     算法：點數 ≈ 指數昨收 × (個股昨日市值 ÷ 該市場普通股總市值) × 個股漲跌%（市值＝已發行股數×昨收）。
     個股漲跌% 來自資金流記錄器（約 1 分鐘更新），指數用即時報價。
     回傳：date, updated, markets:{上市:{index, prev, change, est_sum, total_cap(億), rows}, 上櫃:{...}}，
-    rows 每列 [代號, 名稱, 產業, 漲跌%, 貢獻點數, 權重%]，依點數由大到小。"""
+    rows 每列 [代號, 名稱, 產業, 漲跌%, 貢獻點數, 權重%]，依點數由大到小。
+    另附產業即時動向：events（[{m, t, k:產業/族群, g:名稱, type:strong/weak/focus/surge/disperse, pct, ...}]）、
+    idx（t00、o00 盤中走勢 [[距 09:00 分鐘, 指數]]）、mamt（全市場累計成交金額 [[分鐘, 億]]）。"""
     flow, _ = _flow_data()
     if not flow or not flow.get("stocks"):
         return {"empty": True}
@@ -795,8 +797,13 @@ def get_contribution() -> dict:
         rows.sort(key=lambda r: -r[4])
         out[mkt] = {"index": z, "prev": y, "change": round(z - y, 2) if z and y else None,
                     "est_sum": round(est, 2), "total_cap": round(T / 1e8), "n": len(rows), "rows": rows}
+    fi = flow.get("idx") or {}
+    ev = flow.get("events") or {}
     return {"date": flow.get("date"), "updated": flow.get("updated"),
-            "last_trade_min": flow.get("last_trade_min"), "markets": out}
+            "last_trade_min": flow.get("last_trade_min"), "markets": out,
+            # 產業即時動向：事件清單、加權／櫃買盤中走勢、全市場累計成交金額（億）
+            "events": ev.get("list") or [], "mamt": ev.get("mamt") or [],
+            "idx": {"t00": fi.get("t00") or [], "o00": fi.get("o00") or []}}
 
 
 # ---------- 期貨（期交所 MIS，台指期等） ----------
