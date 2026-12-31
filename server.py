@@ -14,6 +14,7 @@ import os
 import re
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 from datetime import datetime, timedelta, timezone
 import requests
@@ -715,36 +716,78 @@ def get_index_series() -> dict:
 SHARES_TTL = 12 * 3600
 
 
-def _shares_map():
-    """已發行普通股數：證交所／櫃買中心公司基本資料（每天更新一次就夠）。"""
+_bg_busy = set()      # 正在背景更新的 key
+_bg_fail = {}         # key -> 上次失敗時間（60 秒內不重試，免得每個請求都卡在逾時）
+
+
+def _cached_bg(key, ttl, fn, empty):
+    """快取過期時先回舊的、背景再更新；更新失敗就繼續用舊的。完全沒有舊資料才當場抓，抓不到回 empty。"""
+    def run():
+        try:
+            _cache[key] = (time.time(), fn())
+            _bg_fail.pop(key, None)
+        except Exception as e:  # noqa: BLE001
+            _bg_fail[key] = time.time()
+            print("貢獻點數：更新失敗", key, type(e).__name__, str(e)[:120], flush=True)
+        finally:
+            _bg_busy.discard(key)
+
+    hit = _cache.get(key)
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    if time.time() - _bg_fail.get(key, 0) >= 60 and key not in _bg_busy:
+        _bg_busy.add(key)
+        if hit:
+            threading.Thread(target=run, daemon=True).start()
+        else:
+            run()
+    hit = _cache.get(key)
+    return hit[1] if hit else empty
+
+
+def _shares_of(mkt):
+    """某市場的已發行普通股數 {代號: 股數}：證交所／櫃買中心公司基本資料（每天更新一次就夠）。"""
+    base, path = (TWSE, "/opendata/t187ap03_L") if mkt == "上市" else (TPEX, "/mopsfin_t187ap03_O")
+
+    def go():
+        r = _session.get(base + path, timeout=30)
+        r.raise_for_status()
+        out = {}
+        for d in r.json():
+            c = _code(d)
+            n = _num(_f(d, "已發行普通股數或TDR原股發行股數", "IssueShares") or
+                     _ftok(d, ("已發行", "股數"), ("Issue", "Shares")))
+            if c and n:
+                out[c] = n
+        if not out:
+            raise ValueError("沒有資料")
+        return out
+    return _cached_bg("shares:" + mkt, SHARES_TTL, go, {})
+
+
+def _prev_close_of(mkt, flow_date):
+    """某市場普通股昨收：最新一份盤後收盤行情；若那份已是今天（收盤後更新了）就用 收盤−漲跌 回推。"""
+    base, path, ck = (TWSE, "/exchangeReport/STOCK_DAY_ALL", "ClosingPrice") if mkt == "上市" else (TPEX, TPEX_CLOSE, "Close")
+
     def go():
         out = {}
-        for base, path, mkt in ((TWSE, "/opendata/t187ap03_L", "上市"), (TPEX, "/mopsfin_t187ap03_O", "上櫃")):
-            r = _session.get(base + path, timeout=40)
-            r.raise_for_status()
-            for d in r.json():
-                c = _code(d)
-                n = _num(_f(d, "已發行普通股數或TDR原股發行股數", "IssueShares") or
-                         _ftok(d, ("已發行", "股數"), ("Issue", "Shares")))
-                if c and n:
-                    out[c] = (mkt, n)
-        return out
-    return _cached("shares_issued", SHARES_TTL, go)
-
-
-def _prev_close_map(flow_date):
-    """昨收：最新一份盤後收盤行情；若那份已是今天（收盤後更新了）就用 收盤−漲跌 回推。"""
-    out = {}
-    for base, path, ck in ((TWSE, "/exchangeReport/STOCK_DAY_ALL", "ClosingPrice"), (TPEX, TPEX_CLOSE, "Close")):
         for d in _fetch_json(base, path):
             c = _code(d)
-            close, chg = _num(_f(d, ck)), _num(_f(d, "Change"))
-            if not c or not close:
+            if not c or not _STOCK4.match(c):      # 權證、ETF 用不到，先跳過（上櫃一份有上萬筆）
                 continue
-            ds = re.sub(r"\D", "",str(d.get("Date") or ""))
+            close, chg = _num(_f(d, ck)), _num(_f(d, "Change"))
+            if not close:
+                continue
+            ds = re.sub(r"\D", "", str(d.get("Date") or ""))
             same_day = len(ds) == 7 and f"{int(ds[:3]) + 1911}-{ds[3:5]}-{ds[5:]}" == flow_date
             out[c] = (close - chg) if (same_day and chg is not None) else close
-    return out
+        if not out:
+            raise ValueError("沒有資料")
+        return out
+    return _cached_bg(f"prev:{mkt}:{flow_date}", DAILY_TTL, go, {})
+
+
+_STOCK4 = re.compile(r"^[1-9]\d{3}$")
 
 
 @mcp.tool()
@@ -759,16 +802,18 @@ def get_contribution() -> dict:
     flow, _ = _flow_data()
     if not flow or not flow.get("stocks"):
         return {"empty": True}
-    shares = _shares_map()
-    prev = _prev_close_map(flow.get("date"))
-    stock = re.compile(r"^[1-9]\d{3}$")
+    # 四份資料同時抓（平常都在快取裡）；某一邊抓不到，只有那個市場沒有資料，另一邊照常
+    jobs = [(f, a) for m in ("上市", "上櫃") for f, a in ((_shares_of, (m,)), (_prev_close_of, (m, flow.get("date"))))]
+    with ThreadPoolExecutor(4) as ex:
+        res = list(ex.map(lambda x: x[0](*x[1]), jobs))
     # 分母：該市場全部普通股的昨日市值（不只記錄器有看到的）
     caps, tot = {}, {"上市": 0.0, "上櫃": 0.0}
-    for c, (mkt, n) in shares.items():
-        p = prev.get(c)
-        if stock.match(c) and p:
-            caps[c] = n * p
-            tot[mkt] += n * p
+    for mkt, shares, prev in (("上市", res[0], res[1]), ("上櫃", res[2], res[3])):
+        for c, n in shares.items():
+            p = prev.get(c)
+            if _STOCK4.match(c) and p:
+                caps[c] = n * p
+                tot[mkt] += n * p
     # 指數：即時報價（昨收、現價），抓不到就用記錄器的走勢最後一點
     idx = {}
     try:
