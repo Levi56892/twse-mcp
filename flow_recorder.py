@@ -388,8 +388,25 @@ def fetch(ex_list):
 LAST_FETCH = {"ok": 1, "fail": 0}   # 最近一次 fetch：成功幾批、最後連續失敗幾次（給 main 的煞車判斷）
 
 
+# ---------- 分批抓（12-31 使用者決定） ----------
+# 12-28 起永豐每檔快照的流量變成約 5 倍（全市場一輪約 4.1 MB），每分鐘抓全部會超過一天 500 MB。
+# 改成：成交額前 HOT 檔＋族群成員每輪都抓，其他的每輪輪流抓 COLD 檔（最久沒抓的先抓，約 11 輪輪完）。
+# 啟動時、FULL_AT 這幾個時間點、收工前各抓一次全部：開盤集合競價、尾盤集合競價前後才不會算錯。
+HOT = int(os.environ.get("SJ_HOT", "500"))
+COLD = int(os.environ.get("SJ_COLD", "130"))
+FULL_AT = (START + 1, 13 * 60 + 23, 13 * 60 + 31)
+
+
 class Recorder:
     def __init__(self):
+        self.prior = {}        # code -> 上一份紀錄的成交額：今天還沒成交前用來排熱門
+        self.seen = {}         # code -> 最近一次抓到是第幾輪
+        self.round = 0
+        self.full_done = set() # 已經抓過全部的時間點（0＝啟動那次）
+        self.force_full = False
+        self.items = 0         # 累計查了幾檔（算流量用）
+        self.got = 0           # 這一輪拿到幾檔
+        self.sets = [set(), set()]   # 上一輪、這一輪拿到的代號
         self.nets = [0.0] * len(SECTORS)
         self.inten = [0.0] * len(SECTORS)
         self.st = {}           # code -> dict(v, p, a, b, dir)
@@ -496,12 +513,37 @@ class Recorder:
             self.idx["tx"] = sorted(arr + add, key=lambda x: x[0])
         log(f"補台指期缺口 {len(gaps)} 段，共 {len(add)} 點")
 
+    def pick(self):
+        """這一輪要查哪些：回傳 (清單, 是不是全部)。"""
+        if not SJ or len(self.ex) <= HOT + COLD:
+            return self.ex, True
+        now = now_min()
+        if self.force_full or 0 not in self.full_done or any(now >= t and t not in self.full_done for t in FULL_AT):
+            return self.ex, True
+        code = {e: e.split("_", 1)[1].rsplit(".", 1)[0] for e in self.ex}
+        rank = sorted(self.ex, key=lambda e: (-self.samt.get(code[e], 0.0), -self.prior.get(code[e], 0.0)))
+        must = {c for _, cs in THEMES for c in cs}
+        hot = set(rank[:HOT]) | {e for e in self.ex if code[e] in must}
+        cold = sorted((e for e in self.ex if e not in hot), key=lambda e: self.seen.get(code[e], -1))[:COLD]
+        want = hot | set(cold)
+        return [e for e in self.ex if e in want], False
+
     def step(self):
         # 大盤先單獨抓：不受全市場一輪 20 批的影響，任何一批失敗都不會讓指數斷掉
         self.step_index(fetch(["tse_t00.tw", "otc_o00.tw"]))
-        rows = fetch(self.ex)
+        want, full = self.pick()
+        rows = fetch(want)
+        self.round += 1
+        self.items += len(want)
+        self.got = len(rows)
+        if rows:
+            now = {m.get("c") for m in rows}
+            self.sets = [self.sets[1], now]
+            for c in now:
+                self.seen[c] = self.round
+            if full and len(rows) >= 0.8 * len(want):      # 沒抓齊就下一輪再抓一次全部
+                self.full_done |= {0} | {t for t in FULL_AT if now_min() >= t}
         tick = [0.0] * len(SECTORS)
-        n = 0
         for m in rows:
             code = m.get("c")
             if code not in SEC_OF and code not in EXTRA_SET:
@@ -529,7 +571,6 @@ class Recorder:
                 tmin = None
             if tmin is not None and (self.last_t is None or tmin > self.last_t):
                 self.last_t = tmin
-            n += 1
             y = num(m.get("y"))
             self.sinfo[code] = (m.get("n") or code, y, z or (self.sinfo.get(code) or (0, 0, None))[2])
             st = self.st.get(code)
@@ -605,7 +646,7 @@ class Recorder:
             if z:
                 st["p"] = z
             st["a"], st["b"] = a1, b1   # 照實記錄，漲跌停時一邊會是空的
-        self.covered = n
+        self.covered = len(self.sinfo)      # 今天看過的檔數（不是這一輪抓的檔數）
         self.inten = tick
         if self.last_t is not None:
             m = round(min(max(self.last_t - START, 0), END - START - 1), 2)
@@ -631,6 +672,8 @@ class Recorder:
             "writer": WRITER,
             "feed": "sinopac" if SJ else "twse_mis",
             "universe": len(CODES) + len(EXTRA),
+            # 連續兩輪都抓到的代號：漲跌變化才是「約 1 分鐘內」的，網頁判斷急漲急跌只看這些；空的＝不用篩選
+            "hot": sorted(self.sets[0] & self.sets[1]) if SJ and len(self.ex or []) > HOT + COLD else [],
             "seeded": self.seeded,
             "method": "bidask",
             "unit": "億元",
@@ -917,10 +960,13 @@ SJ_WHO = "全市場報價"
 PACE = {"hist": [], "iv": None, "n": 0}
 
 
-def sj_pace(base):
+PER_ITEM = 4.1 / 1990      # 每檔快照約幾 MB（12-31 實測），還沒量到今天的數字前先用
+
+
+def sj_pace(base, items, per_round, total):
     """永豐流量保護：保證收盤前用量不超過上限的 90%，額度夠就維持 base 秒。回傳 (間隔秒數, 給紀錄用的文字)。
-    每輪用量＝開盤後最近 20 分鐘的平均（永豐回報用量會晚十幾秒，單看一輪會忽高忽低）；
-    開盤前不算，登入下載商品檔那一次的突發用量才不會把整個早上拖慢。"""
+    items：累計查了幾檔；per_round：平常一輪幾檔；total：全部幾檔（還沒做的「抓全部」先預留額度）。
+    每檔用量＝開盤後最近 20 分鐘的平均（永豐回報用量會晚十幾秒，輪數太少時不準，先用 PER_ITEM）。"""
     used, lim = sj_source.usage_mb()
     if used is None or not lim:
         return base, ""
@@ -928,15 +974,17 @@ def sj_pace(base):
     if H and used < H[-1][1] - 1:       # 永豐換日歸零
         H.clear()
     if now_min() >= START:
-        H.append((now, used))
-    while len(H) > 5 and now - H[0][0] > 1200:
+        H.append((now, used, items))
+    while len(H) > 8 and now - H[0][0] > 1200:
         H.pop(0)
+    each = (used - H[0][1]) / (items - H[0][2]) if len(H) >= 8 and items > H[0][2] else PER_ITEM
+    per = each * per_round
+    fulls = sum(1 for t in FULL_AT + (END,) if t > now_min()) if total > per_round else 0
     remain = max(1.0, END - now_min()) * 60
-    budget = lim * 0.9 - used
-    per = (used - H[0][1]) / (len(H) - 1) if len(H) > 1 else 0.0
+    budget = lim * 0.9 - used - fulls * each * total
     iv = 300 if budget <= 0 else round(min(300, max(base, per * remain / budget)))
     if PACE["iv"] is not None and abs(iv - PACE["iv"]) >= 5:
-        log(f"永豐流量 {used}/{lim} MB，間隔調整為 {iv} 秒（平均一輪 {per:.2f} MB）")
+        log(f"永豐流量 {used}/{lim} MB，間隔調整為 {iv} 秒（平常一輪約 {per:.2f} MB）")
     PACE["iv"] = iv
     PACE["n"] += 1
     if PACE["n"] % 15 == 0:
@@ -967,6 +1015,7 @@ def main():
     load_themes()
     EXTRA_SET.update(EXTRA)
     rec, pusher = Recorder(), Pusher()
+    rec.prior = {x[0]: x[5] or 0 for x in (prev or {}).get("stocks") or [] if len(x) > 5}
     if prev and prev.get("date") == datetime.now(TW).strftime("%Y-%m-%d") and prev.get("hist"):
         resume(rec, prev)
     # 08:57:30 開始抓：全市場一輪約 15–20 秒（證交所慢的時候會更久），9:00 開盤前每檔都先看過一次（成交量 0），開盤那筆集合競價才能照開高／開低直接算
@@ -1008,12 +1057,13 @@ def main():
         interval = SJ_POLL_SEC if SJ else POLL_SEC   # 永豐、證交所都是 60 秒一輪
         extra = ""
         if SJ:
-            interval, extra = sj_pace(interval)
+            interval, extra = sj_pace(interval, rec.items, min(len(rec.ex), HOT + COLD + 20), len(rec.ex))
         if time.time() - last_push >= PUSH_SEC and pl:
             pusher.push(pl)
             last_push = time.time()
-            log(f"已存檔 m={rec.hist[-1]['m']} 這輪 {took:.1f} 秒拿到 {rec.covered} 檔 全市場 {sum(rec.nets)/1e8:+.2f} 億{extra}")
+            log(f"已存檔 m={rec.hist[-1]['m']} 這輪 {took:.1f} 秒抓 {rec.got} 檔（今天看過 {rec.covered}）全市場 {sum(rec.nets)/1e8:+.2f} 億{extra}")
         time.sleep(max(1, interval - (time.time() - t0)))
+    rec.force_full = True
     rec.step()
     CURRENT["payload"] = rec.payload()
     pusher.push(CURRENT["payload"])
