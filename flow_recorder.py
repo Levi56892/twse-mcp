@@ -917,36 +917,26 @@ SJ_WHO = "全市場報價"
 PACE = {"hist": [], "iv": None, "n": 0}
 
 
-def sj_pace(base, items):
+def sj_pace(base):
     """永豐流量保護：保證收盤前用量不超過上限的 90%，額度夠就維持 base 秒。回傳 (間隔秒數, 給紀錄用的文字)。
-    12-31 起分開算：記錄器自己一輪的用量（跟著輪數走）、其他用量（網頁查報價、K 線…，跟著時間走，看最近 20 分鐘）。
-    以前混在一起算，開盤前一次突發用量就會把整個早上拖慢，間隔拉長後每輪又分到更多其他用量，惡性循環。"""
+    每輪用量＝開盤後最近 20 分鐘的平均（永豐回報用量會晚十幾秒，單看一輪會忽高忽低）；
+    開盤前不算，登入下載商品檔那一次的突發用量才不會把整個早上拖慢。"""
     used, lim = sj_source.usage_mb()
     if used is None or not lim:
         return base, ""
     now, H = time.time(), PACE["hist"]
     if H and used < H[-1][1] - 1:       # 永豐換日歸零
         H.clear()
-    H.append((now, used))
-    while len(H) > 2 and now - H[0][0] > 1200:
+    if now_min() >= START:
+        H.append((now, used))
+    while len(H) > 5 and now - H[0][0] > 1200:
         H.pop(0)
-    remain = max(1.0, END - now_min())  # 分鐘
+    remain = max(1.0, END - now_min()) * 60
     budget = lim * 0.9 - used
-    own = sj_source.round_mb(SJ_WHO, items)
-    rest = 0.0
-    if not own and len(H) > 1:          # 量不到單輪用量：用最近幾輪的中位數，不受單次突發影響
-        d = sorted(b[1] - a[1] for a, b in zip(H, H[1:]))
-        own = d[len(d) // 2]
-    elif own:
-        # 至少用 15 分鐘平均，剛開始的突發用量才不會被放大成一整天
-        rest = max(0.0, used - H[0][1] - own * (len(H) - 1)) / max(15.0, (now - H[0][0]) / 60)
-    avail = budget - rest * remain
-    if avail <= 0:
-        iv = 300
-    else:
-        iv = round(min(300, max(base, (own or 0) * remain * 60 / avail)))
+    per = (used - H[0][1]) / (len(H) - 1) if len(H) > 1 else 0.0
+    iv = 300 if budget <= 0 else round(min(300, max(base, per * remain / budget)))
     if PACE["iv"] is not None and abs(iv - PACE["iv"]) >= 5:
-        log(f"永豐流量 {used}/{lim} MB，間隔調整為 {iv} 秒（一輪約 {own or 0:.2f} MB、其他每分鐘約 {rest:.2f} MB）")
+        log(f"永豐流量 {used}/{lim} MB，間隔調整為 {iv} 秒（平均一輪 {per:.2f} MB）")
     PACE["iv"] = iv
     PACE["n"] += 1
     if PACE["n"] % 15 == 0:
@@ -1018,7 +1008,7 @@ def main():
         interval = SJ_POLL_SEC if SJ else POLL_SEC   # 永豐、證交所都是 60 秒一輪
         extra = ""
         if SJ:
-            interval, extra = sj_pace(interval, len(rec.ex) + 2)
+            interval, extra = sj_pace(interval)
         if time.time() - last_push >= PUSH_SEC and pl:
             pusher.push(pl)
             last_push = time.time()

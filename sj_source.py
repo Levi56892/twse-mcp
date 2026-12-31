@@ -67,89 +67,43 @@ def usage_mb():
         return None, None
 
 
-# ---------- 流量明細（12-31）：每次查詢前後各讀一次用量，記到對應用途 ----------
-# 兩個查詢同時進行時分不開是誰用的，只記次數、不記 MB，會落在「分不出來」；
-# 「分不出來」也包含登入下載商品檔，以及同一帳號在別的地方使用 API。
+# ---------- 流量明細（12-31） ----------
+# 只記每個用途查了幾次、幾檔。永豐回報的用量會晚十幾秒才跳，不能用「查詢前後相減」算是誰用的
+# （12-31 試過，會記到別人頭上）；要看誰在用，就看哪一種查詢之後總用量才增加。
 _mlock = threading.Lock()
-_active = []
-_usage_pause = [0.0]
-METER = {"since": None, "base": None, "last": None, "by": {}}
-
-
-def _raw_usage():
-    """今天已用的位元組數；讀不到回傳 None（失敗後 60 秒內不再讀，避免拖慢查詢）。"""
-    if time.time() < _usage_pause[0]:
-        return None
-    try:
-        n = int(api().usage().bytes)
-    except Exception:  # noqa: BLE001
-        _usage_pause[0] = time.time() + 60
-        return None
-    with _mlock:
-        if METER["base"] is None or n < METER["last"] - 1048576:      # 第一次，或永豐換日歸零
-            METER.update(since=datetime.now(TW).strftime("%m-%d %H:%M:%S"), base=n, by={})
-            METER["last"] = n
-        METER["last"] = max(METER["last"], n)
-    return n
+METER = {"since": None, "by": {}}
 
 
 @contextmanager
 def _meter(who, items):
     """who：用途名稱；items：這次查幾檔（K 線查詢填 1）。"""
-    me = {"mixed": False}
     with _mlock:
-        if _active:
-            me["mixed"] = True
-            for x in _active:
-                x["mixed"] = True
-        _active.append(me)
-    ok = False
-    try:
-        b = _raw_usage()
-        yield
-        ok = True
-    finally:
-        a = _raw_usage() if ok else None
-        with _mlock:
-            _active.remove(me)
-            r = METER["by"].setdefault(who, {"calls": 0, "items": 0, "bytes": 0, "clean": 0})
-            r["calls"] += 1
-            r["items"] += items
-            if ok and a is not None and b is not None and a >= b and not me["mixed"]:
-                r["bytes"] += a - b
-                r["clean"] += items      # 量得準的檔數，用來算每檔平均
-
-
-def round_mb(who, items):
-    """用量得準的那幾次推算：某用途查 items 檔大約要幾 MB；還沒有數字回傳 None。"""
-    with _mlock:
-        r = METER["by"].get(who)
-        return r["bytes"] / r["clean"] * items / 1048576 if r and r["clean"] and r["bytes"] else None
+        if METER["since"] is None:
+            METER["since"] = datetime.now(TW).strftime("%m-%d %H:%M:%S")
+        r = METER["by"].setdefault(who, {"calls": 0, "items": 0})
+        r["calls"] += 1
+        r["items"] += items
+    yield
 
 
 def usage_stats():
-    """流量明細（start_recorder 會一起回傳）。mb：量得準的部分；other_mb：分不出來的部分。"""
+    """流量明細（start_recorder 會一起回傳）：套件版本、目前總用量、各用途次數與檔數。"""
     try:
         import shioaji as sj
         ver = getattr(sj, "__version__", "")
     except Exception:  # noqa: BLE001
         ver = None
+    used, lim = usage_mb()
     with _mlock:
-        by = {k: {"calls": v["calls"], "items": v["items"], "mb": round(v["bytes"] / 1048576, 2)}
-              for k, v in sorted(METER["by"].items(), key=lambda x: -x[1]["bytes"])}
-        known = sum(v["bytes"] for v in METER["by"].values())
-        base, last, since = METER["base"], METER["last"], METER["since"]
-    return {"shioaji": ver, "since": since,
-            "base_mb": None if base is None else round(base / 1048576, 1),
-            "used_mb": None if last is None else round(last / 1048576, 1),
-            "by": by, "other_mb": None if base is None else round((last - base - known) / 1048576, 2)}
+        by = {k: dict(v) for k, v in sorted(METER["by"].items(), key=lambda x: -x[1]["items"])}
+        since = METER["since"]
+    return {"shioaji": ver, "since": since, "used_mb": used, "limit_mb": lim, "by": by}
 
 
 def usage_text():
     s = usage_stats()
-    return (f"流量明細（{s['since']} 起，套件 {s['shioaji']}）：" +
-            "、".join(f"{k} {v['mb']} MB／{v['calls']} 次" for k, v in s["by"].items()) +
-            f"、分不出來 {s['other_mb']} MB")
+    return (f"流量明細（{s['since']} 起，套件 {s['shioaji']}，共用 {s['used_mb']} MB）：" +
+            "、".join(f"{k} {v['calls']} 次 {v['items']} 檔" for k, v in s["by"].items()))
 
 
 def _wait():
