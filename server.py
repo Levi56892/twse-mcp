@@ -1702,13 +1702,22 @@ def _scheduler():
         time.sleep(60)
 
 
+def _sj_usage():
+    """永豐流量明細：各用途用了多少（沒啟用永豐時回傳 None）。"""
+    try:
+        import sj_source
+        return sj_source.usage_stats() if sj_source.ENABLED else None
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
 @mcp.tool()
 def start_recorder(force: bool = False) -> dict:
     """喚醒伺服器並啟動「盤中資金流記錄器」（交易日 08:57～13:46 有效；force=true 可在其他時間手動啟動）。
     回傳：result（started / already_running / outside_hours / done_today / no_token）、status、day、started。"""
     r = _rec_start(force=force)
     return {"result": r, "status": _rec["status"], "day": _rec["day"], "started": _rec["started"],
-            "log": _rec.get("log", [])[-20:],
+            "log": _rec.get("log", [])[-20:], "usage": _sj_usage(),
             "night": {k: _night[k] for k in ("session", "status", "started")}}
 
 

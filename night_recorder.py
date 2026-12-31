@@ -76,7 +76,7 @@ except Exception:  # noqa: BLE001
 
 def fetch_night():
     if SJ:             # 12-01 起期交所對 Render 回 520，改用永豐；只收夜盤的報價
-        q = sj_source.fut_quote()
+        q = sj_source.fut_quote("記錄器台指期")
         return q if q["SymbolID"].endswith("-M") else None
     body = {"MarketType": "1", "SymbolType": "F", "KindID": "1", "CID": "TXF", "ExpireMonth": "",
             "RowSize": "全部", "PageNo": "", "SortColumn": "", "AscDesc": "A"}

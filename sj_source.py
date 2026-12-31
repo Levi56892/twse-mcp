@@ -7,6 +7,7 @@
 import os
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 TW = timezone(timedelta(hours=8))
@@ -64,6 +65,91 @@ def usage_mb():
         return round(u.bytes / 1048576, 1), round(u.limit_bytes / 1048576, 1)
     except Exception:  # noqa: BLE001
         return None, None
+
+
+# ---------- 流量明細（12-31）：每次查詢前後各讀一次用量，記到對應用途 ----------
+# 兩個查詢同時進行時分不開是誰用的，只記次數、不記 MB，會落在「分不出來」；
+# 「分不出來」也包含登入下載商品檔，以及同一帳號在別的地方使用 API。
+_mlock = threading.Lock()
+_active = []
+_usage_pause = [0.0]
+METER = {"since": None, "base": None, "last": None, "by": {}}
+
+
+def _raw_usage():
+    """今天已用的位元組數；讀不到回傳 None（失敗後 60 秒內不再讀，避免拖慢查詢）。"""
+    if time.time() < _usage_pause[0]:
+        return None
+    try:
+        n = int(api().usage().bytes)
+    except Exception:  # noqa: BLE001
+        _usage_pause[0] = time.time() + 60
+        return None
+    with _mlock:
+        if METER["base"] is None or n < METER["last"] - 1048576:      # 第一次，或永豐換日歸零
+            METER.update(since=datetime.now(TW).strftime("%m-%d %H:%M:%S"), base=n, by={})
+            METER["last"] = n
+        METER["last"] = max(METER["last"], n)
+    return n
+
+
+@contextmanager
+def _meter(who, items):
+    """who：用途名稱；items：這次查幾檔（K 線查詢填 1）。"""
+    me = {"mixed": False}
+    with _mlock:
+        if _active:
+            me["mixed"] = True
+            for x in _active:
+                x["mixed"] = True
+        _active.append(me)
+    ok = False
+    try:
+        b = _raw_usage()
+        yield
+        ok = True
+    finally:
+        a = _raw_usage() if ok else None
+        with _mlock:
+            _active.remove(me)
+            r = METER["by"].setdefault(who, {"calls": 0, "items": 0, "bytes": 0, "clean": 0})
+            r["calls"] += 1
+            r["items"] += items
+            if ok and a is not None and b is not None and a >= b and not me["mixed"]:
+                r["bytes"] += a - b
+                r["clean"] += items      # 量得準的檔數，用來算每檔平均
+
+
+def round_mb(who, items):
+    """用量得準的那幾次推算：某用途查 items 檔大約要幾 MB；還沒有數字回傳 None。"""
+    with _mlock:
+        r = METER["by"].get(who)
+        return r["bytes"] / r["clean"] * items / 1048576 if r and r["clean"] and r["bytes"] else None
+
+
+def usage_stats():
+    """流量明細（start_recorder 會一起回傳）。mb：量得準的部分；other_mb：分不出來的部分。"""
+    try:
+        import shioaji as sj
+        ver = getattr(sj, "__version__", "")
+    except Exception:  # noqa: BLE001
+        ver = None
+    with _mlock:
+        by = {k: {"calls": v["calls"], "items": v["items"], "mb": round(v["bytes"] / 1048576, 2)}
+              for k, v in sorted(METER["by"].items(), key=lambda x: -x[1]["bytes"])}
+        known = sum(v["bytes"] for v in METER["by"].values())
+        base, last, since = METER["base"], METER["last"], METER["since"]
+    return {"shioaji": ver, "since": since,
+            "base_mb": None if base is None else round(base / 1048576, 1),
+            "used_mb": None if last is None else round(last / 1048576, 1),
+            "by": by, "other_mb": None if base is None else round((last - base - known) / 1048576, 2)}
+
+
+def usage_text():
+    s = usage_stats()
+    return (f"流量明細（{s['since']} 起，套件 {s['shioaji']}）：" +
+            "、".join(f"{k} {v['mb']} MB／{v['calls']} 次" for k, v in s["by"].items()) +
+            f"、分不出來 {s['other_mb']} MB")
 
 
 def _wait():
@@ -158,14 +244,15 @@ def _kcontract(key):
     return _contract(key)
 
 
-def kbars(key, start, end):
+def kbars(key, start, end, who="K線"):
     """1 分 K：key＝t00／o00／TX，start、end＝'YYYY-MM-DD'。
     回傳 [(台灣時間 datetime（該分鐘結束時間）, 開, 高, 低, 收, 量, 金額)]。"""
     c = _kcontract(key)
     if c is None:
         raise RuntimeError(f"永豐找不到 {key}")
     _wait()
-    kb = api().kbars(c, start=start, end=end)
+    with _meter(who, 1):
+        kb = api().kbars(c, start=start, end=end)
     out = []
     amt = list(getattr(kb, "Amount", None) or [])
     for i, t in enumerate(kb.ts):
@@ -175,7 +262,7 @@ def kbars(key, start, end):
     return out
 
 
-def fut_quote():
+def fut_quote(who="網頁台指期"):
     """台指期即時報價（12-01 起取代期交所 MIS，期交所對 Render 回 520）。
     近月、次月連續合約一起查，取成交量較大的那個；欄位名稱跟期交所一樣，各處原本的計算不用改。
     SymbolID 結尾 -F＝日盤、-M＝夜盤，依「最後成交時間」判斷。抓不到就丟出例外。"""
@@ -191,7 +278,8 @@ def fut_quote():
     if not cs:
         raise RuntimeError("永豐找不到台指期合約")
     _wait()
-    snaps = [s for s in a.snapshots(cs) if s.close]
+    with _meter(who, len(cs)):
+        snaps = [s for s in a.snapshots(cs) if s.close]
     if not snaps:
         raise RuntimeError("永豐沒有台指期報價")
     s = max(snaps, key=lambda x: (x.ts // 86_400_000_000_000, x.total_volume or 0))   # 先比日期，再比成交量
@@ -213,7 +301,7 @@ def tx_day_minutes():
     """今天台指期日盤的 1 分 K → [[距 09:00 分鐘數, 收盤價, 從 08:45 起的累計口數]]，用來補中斷的那一段。"""
     d = datetime.now(TW).strftime("%Y-%m-%d")
     out, vol = [], 0
-    for dt, _o, _h, _l, c, v, _amt in kbars("TX", d, d):
+    for dt, _o, _h, _l, c, v, _amt in kbars("TX", d, d, "補台指期缺口"):
         hm = dt.hour * 100 + dt.minute
         if dt.strftime("%Y-%m-%d") != d or not 845 <= hm <= 1345 or not c:
             continue
@@ -222,7 +310,7 @@ def tx_day_minutes():
     return out
 
 
-def fetch(ex_list):
+def fetch(ex_list, who="網頁報價"):
     """ex_list：['tse_2330.tw', 'otc_o00.tw', ...]（跟 MIS 一樣的寫法）→ MIS 格式的 rows；整批失敗回傳 None。"""
     keys = [e.split("_", 1)[1].rsplit(".", 1)[0] for e in ex_list]
     pairs = [(k, _contract(k)) for k in keys]
@@ -232,7 +320,8 @@ def fetch(ex_list):
         part = pairs[i:i + CHUNK]
         _wait()
         try:
-            snaps = api().snapshots([c for _, c in part])
+            with _meter(who, len(part)):
+                snaps = api().snapshots([c for _, c in part])
             ok += 1
         except Exception as e:  # noqa: BLE001
             fail += 1
