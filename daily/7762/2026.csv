@@ -1,0 +1,4 @@
+date,open,high,low,close,volume_lots,foreign_lots,trust_lots,dealer_lots,total_lots,margin_lots,short_lots,sbl_lots,foreign_hold_lots,foreign_hold_pct,margin_buy_lots,margin_sell_lots,margin_repay_lots
+2026-12-29,38.2,38.4,37,37.15,756,1,0,-3,-2,,,,31,0.05,,,
+2026-12-30,36.95,37.95,35.8,37.15,350,83,0,0,83,,,,114,0.17,,,
+2026-12-31,36.25,38,36.25,38,190,66,0,0,66,,,,180,0.28,,,
